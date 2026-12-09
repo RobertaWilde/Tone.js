@@ -44,6 +44,14 @@ export class Reverb extends Effect<ReverbOptions> {
 	private _preDelay: Seconds;
 
 	/**
+	 * Fraction of the rendered buffer over which the tail is faded down
+	 * to zero. The fade is applied to the rendered impulse response so
+	 * that the reverb tail reaches silence continuously rather than being
+	 * abruptly cut off.
+	 */
+	private readonly _tailFadeRatio = 0.125;
+
+	/**
 	 * Resolves when the reverb buffer is generated. Whenever either {@link decay}
 	 * or {@link preDelay} are set, you have to wait until {@link ready} resolves
 	 * before the IR is generated with the latest values.
@@ -132,11 +140,16 @@ export class Reverb extends Effect<ReverbOptions> {
 		// predelay
 		gainNode.gain.setValueAtTime(0, 0);
 		gainNode.gain.setValueAtTime(1, this._preDelay);
-		// decay
-		gainNode.gain.exponentialApproachValueAtTime(
+		// decay: approach zero exponentially for the whole decay time.
+		// A linear ramp to zero is avoided because the underlying
+		// cancelAndHold/linearRamp automation collapses to zero early,
+		// leaving a discontinuity in the rendered impulse response.
+		const timeConstant =
+			Math.log(this.toSeconds(this.decay) + 1) / Math.log(200);
+		gainNode.gain.setTargetAtTime(
 			0,
 			this._preDelay,
-			this.decay
+			timeConstant
 		);
 
 		// render the buffer
@@ -145,10 +158,37 @@ export class Reverb extends Effect<ReverbOptions> {
 
 		// wait for the previous `ready` to resolve
 		await previousReady;
+		const renderedBuffer = (await renderPromise).get() as AudioBuffer;
+		// fade the tail of the impulse response down to exactly zero so that
+		// it decays to silence continuously instead of being cut off
+		this._fadeTailToZero(renderedBuffer);
 		// set the buffer
-		this._convolver.buffer = (await renderPromise).get() as AudioBuffer;
+		this._convolver.buffer = renderedBuffer;
 
 		return this;
+	}
+
+	/**
+	 * Apply a linear fade-out to the end of each channel of the rendered
+	 * impulse response, guaranteeing that the final sample is exactly 0.
+	 * The exponential envelope has already decayed to a low level by the
+	 * time the fade starts, so the slope stays continuous. The fade runs
+	 * once per buffer generation (not per audio block), so it adds no
+	 * per-voice cost and keeps runtime overhead effectively unchanged.
+	 */
+	private _fadeTailToZero(buffer: AudioBuffer): void {
+		const fadeLength = Math.max(
+			2,
+			Math.round(buffer.length * this._tailFadeRatio)
+		);
+		for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+			const data = buffer.getChannelData(channel);
+			const start = buffer.length - fadeLength;
+			for (let i = start; i < buffer.length; i++) {
+				const fade = (buffer.length - 1 - i) / (fadeLength - 1);
+				data[i] *= fade;
+			}
+		}
 	}
 
 	dispose(): this {
